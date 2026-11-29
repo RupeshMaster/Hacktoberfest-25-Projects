@@ -21,11 +21,13 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import namedtuple
 
 HEADING = "## Projects"
 COLUMNS = 4
+FIRST_NUMBER = 0
 MAX_DESCRIPTION = 120
 PLACEHOLDERS = {"n/a", "na", "(not specified)", "not specified", "unknown", "tbd", "-"}
 
@@ -40,7 +42,11 @@ Problem = namedtuple("Problem", "line message")
 
 
 def split_cells(line):
-    """Split a table row into cells, keeping escaped pipes inside a cell."""
+    """Split a table row into cells, keeping escaped pipes inside a cell.
+
+    GitHub keeps a pipe in the cell whenever a backslash comes right before
+    it, including after a doubled backslash.
+    """
     parts = re.split(r"(?<!\\)\|", line.strip())
     if parts and parts[0] == "":
         parts = parts[1:]
@@ -51,13 +57,16 @@ def split_cells(line):
 
 def find_rows(text):
     """Return (rows, problems) for the table under the Projects heading."""
+    lines = text.split("\n")
     rows = []
     problems = []
     in_section = False
-    seen_separator = False
-    blank_line = None
-    for number, line in enumerate(text.split("\n"), 1):
-        stripped = line.strip()
+    in_table = False
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        number = index + 1
+        index += 1
         if stripped.startswith("## "):
             if in_section:
                 break
@@ -65,22 +74,20 @@ def find_rows(text):
             continue
         if not in_section:
             continue
-        if not stripped:
-            if seen_separator and blank_line is None:
-                blank_line = number
-            continue
         if not stripped.startswith("|"):
-            if seen_separator:
-                break
+            # Markdown ends a table at a blank line or a line of text.
+            in_table = False
             continue
-        if not seen_separator:
-            seen_separator = bool(SEPARATOR.match(stripped))
-            continue
-        if blank_line is not None:
-            # Markdown ends a table at a blank line, so later rows show up as plain text.
+        if not in_table:
+            in_table = True
+            following = lines[index].strip() if index < len(lines) else ""
+            if SEPARATOR.match(following):
+                index += 1  # header row and its |---| line
+                continue
             problems.append(Problem(
-                blank_line, "blank line inside the table; the rows after it will not render"))
-            blank_line = None
+                number,
+                "row is not part of a table (a blank line, text or a missing |---| line "
+                "comes before it); it and the rows below it will not render"))
         rows.append(Row(number, split_cells(stripped)))
     return rows, problems
 
@@ -117,7 +124,7 @@ def check_table(rows):
     if not rows:
         return [Problem(1, f'no project table found under "{HEADING}"')], notes
 
-    expected = None
+    expected = FIRST_NUMBER
     seen = {}
     long_descriptions = 0
     for row in rows:
@@ -126,18 +133,17 @@ def check_table(rows):
             problems.append(Problem(
                 row.line,
                 f"row has {len(cells)} columns, expected {COLUMNS} (check for a missing or extra |)"))
-            if expected is not None:
-                expected += 1
+            expected += 1
             continue
         number, project, stack, description = cells
 
         if not number.isdigit():
             problems.append(Problem(row.line, f'Sr. No "{number}" is not a number'))
-            if expected is not None:
-                expected += 1
+            expected += 1
         else:
-            if expected is not None and int(number) != expected:
+            if int(number) != expected:
                 problems.append(Problem(row.line, f"Sr. No is {number}, expected {expected}"))
+            # Follow the number that is written, so one mistake is reported once.
             expected = int(number) + 1
 
         links = LINK.findall(project)
@@ -146,6 +152,8 @@ def check_table(rows):
         for position, (name, url) in enumerate(links):
             if not url.startswith("https://"):
                 problems.append(Problem(row.line, f"link must start with https://: {url}"))
+            elif not urllib.parse.urlsplit(url).hostname:
+                problems.append(Problem(row.line, f"link has no host name: {url}"))
             if "?" in url:
                 problems.append(Problem(row.line, f"link has a query string: {url}"))
             if url.lower().rstrip("/").endswith(".git"):
@@ -265,6 +273,16 @@ def check_other_links(others, status=url_status):
     return problems
 
 
+def not_a_repository(others):
+    """Notes for GitHub links that point at an account or project board, not a repository."""
+    notes = []
+    for url, line in sorted(others.items(), key=lambda item: item[1]):
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host in ("github.com", "www.github.com"):
+            notes.append(f"line {line}: link is not a repository, so it was only checked for a reply: {url}")
+    return notes
+
+
 def report(path, problems, notes):
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     for problem in sorted(problems):
@@ -307,7 +325,7 @@ def main(argv=None):
             return 2
         repo_problems, repo_notes = check_repos(repos, found)
         problems += repo_problems + check_other_links(others)
-        notes += repo_notes
+        notes += repo_notes + not_a_repository(others)
 
     report(args.readme, problems, notes)
     if problems:

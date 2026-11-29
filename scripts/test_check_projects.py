@@ -41,16 +41,44 @@ class FindRowsTest(unittest.TestCase):
         self.assertEqual(rows[0].cells, ["1", "[a](https://github.com/o/a)", "Go", "Text."])
 
     def test_escaped_pipe_stays_in_its_cell(self):
-        rows, _ = cp.find_rows(HEADER + row(0, description=r"a \| b") + "\n")
-        self.assertEqual(len(rows[0].cells), 4)
+        # GitHub renders both of these as one cell containing a pipe.
+        for description in (r"a \| b", r"a \\| b"):
+            rows, _ = cp.find_rows(HEADER + row(0, description=description) + "\n")
+            self.assertEqual(len(rows[0].cells), 4, description)
 
     def test_blank_line_inside_the_table(self):
-        found = messages(row(0), "", row(1))
-        self.assertEqual(len(found), 1)
-        self.assertIn("blank line inside the table", found[0])
+        rows, problems = cp.find_rows(HEADER + row(0) + "\n\n" + row(1) + "\n" + row(2) + "\n")
+        self.assertEqual([r.line for r in rows], [6, 8, 9])
+        self.assertEqual([p.line for p in problems], [8])
+        self.assertIn("not part of a table", problems[0].message)
+
+    def test_rows_after_an_interruption_are_still_checked(self):
+        for interruption in ("", "Some text.", "\nSome text.\n"):
+            found = messages(row(0), interruption, row(1), row(3))
+            self.assertEqual(len(found), 2, interruption)
+            self.assertIn("not part of a table", found[0])
+            self.assertEqual(found[1], "Sr. No is 3, expected 2")
 
     def test_blank_line_after_the_table_is_fine(self):
         self.assertEqual(messages(row(0), row(1), ""), [])
+        self.assertEqual(messages(row(0), row(1), "", "Some text."), [])
+
+    def test_row_before_the_separator_is_reported(self):
+        text = (
+            "## Projects\n"
+            "| Sr. No | Project | Tech Stack | Description |\n"
+            + row(0) + "\n"
+            "|--------|---------|------------|-------------|\n"
+            + row(1) + "\n"
+        )
+        rows, problems = cp.find_rows(text)
+        self.assertEqual([p.line for p in problems], [2])
+        self.assertIn(3, [r.line for r in rows])
+
+    def test_table_without_separator_is_reported(self):
+        rows, problems = cp.find_rows("## Projects\n" + row(0) + "\n" + row(1) + "\n")
+        self.assertEqual([p.line for p in problems], [2])
+        self.assertEqual(len(rows), 2)
 
 
 class CheckTableTest(unittest.TestCase):
@@ -65,7 +93,10 @@ class CheckTableTest(unittest.TestCase):
         self.assertEqual(messages(row(0), row(1), row(3), row(4)), ["Sr. No is 3, expected 2"])
 
     def test_repeated_number(self):
-        self.assertEqual(messages(row(5), row(5, name="other")), ["Sr. No is 5, expected 6"])
+        self.assertEqual(messages(row(0), row(1), row(1, name="other")), ["Sr. No is 1, expected 2"])
+
+    def test_list_must_start_at_zero(self):
+        self.assertEqual(messages(row(1), row(2), row(3)), ["Sr. No is 1, expected 0"])
 
     def test_number_is_not_a_number(self):
         self.assertEqual(messages(row(0), row("x"), row(2)), ['Sr. No "x" is not a number'])
@@ -88,6 +119,7 @@ class CheckTableTest(unittest.TestCase):
         self.assertIn("https://", messages(row(0, url="http://github.com/o/a"))[0])
         self.assertIn("query string", messages(row(0, url="https://github.com/o/a?tab=readme"))[0])
         self.assertIn(".git", messages(row(0, url="https://github.com/o/a.git"))[0])
+        self.assertEqual(messages(row(0, url="https://")), ["link has no host name: https://"])
 
     def test_duplicate_ignores_case_slash_and_git_suffix(self):
         found = messages(
@@ -207,6 +239,15 @@ class OnlineChecksTest(unittest.TestCase):
             ["link returns HTTP 404: https://b", "link could not be reached: https://c",
              "link returns HTTP 500: https://e"],
         )
+
+
+    def test_not_a_repository(self):
+        others = {"https://github.com/SomeOrg": 6, "https://gitlab.com/o/b": 7,
+                  "https://github.com/orgs/SomeOrg/projects/1": 8}
+        notes = cp.not_a_repository(others)
+        self.assertEqual(len(notes), 2)
+        self.assertIn("line 6: link is not a repository", notes[0])
+        self.assertIn("line 8:", notes[1])
 
 
 class MainTest(unittest.TestCase):
