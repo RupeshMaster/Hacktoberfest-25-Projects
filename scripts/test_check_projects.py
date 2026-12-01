@@ -41,10 +41,20 @@ class FindRowsTest(unittest.TestCase):
         self.assertEqual(rows[0].cells, ["1", "[a](https://github.com/o/a)", "Go", "Text."])
 
     def test_escaped_pipe_stays_in_its_cell(self):
-        # GitHub renders both of these as one cell containing a pipe.
-        for description in (r"a \| b", r"a \\| b"):
-            rows, _ = cp.find_rows(HEADER + row(0, description=description) + "\n")
-            self.assertEqual(len(rows[0].cells), 4, description)
+        # One backslash escapes the pipe, so it stays in the cell.
+        rows, _ = cp.find_rows(HEADER + row(0, description=r"a \| b") + "\n")
+        self.assertEqual(len(rows[0].cells), 4)
+        self.assertEqual(rows[0].cells[3], r"a \| b")
+
+    def test_doubled_backslash_pipe_is_a_column_boundary(self):
+        # Two backslashes pair up into a literal backslash, so the pipe
+        # after them is a real delimiter: the row has five cells, not four.
+        rows, _ = cp.find_rows(HEADER + row(0, description=r"a \\| b") + "\n")
+        self.assertEqual(len(rows[0].cells), 5)
+        self.assertEqual(
+            messages(row(0, description=r"a \\| b")),
+            ["row has 5 columns, expected 4 (check for a missing or extra |)"],
+        )
 
     def test_blank_line_inside_the_table(self):
         rows, problems = cp.find_rows(HEADER + row(0) + "\n\n" + row(1) + "\n" + row(2) + "\n")
@@ -241,13 +251,21 @@ class OnlineChecksTest(unittest.TestCase):
         )
 
 
-    def test_not_a_repository(self):
+    def test_github_account_links_are_problems(self):
         others = {"https://github.com/SomeOrg": 6, "https://gitlab.com/o/b": 7,
                   "https://github.com/orgs/SomeOrg/projects/1": 8}
-        notes = cp.not_a_repository(others)
-        self.assertEqual(len(notes), 2)
-        self.assertIn("line 6: link is not a repository", notes[0])
-        self.assertIn("line 8:", notes[1])
+        problems = cp.check_github_account_links(others)
+        self.assertEqual(
+            [(p.line, p.message) for p in problems],
+            [(6, "link is not a GitHub repository: https://github.com/SomeOrg"),
+             (8, "link is not a GitHub repository: https://github.com/orgs/SomeOrg/projects/1")],
+        )
+
+    def test_check_other_links_skips_github_account_links(self):
+        codes = {"https://github.com/SomeOrg": 200, "https://b": 404}
+        problems = cp.check_other_links(
+            {url: n for n, url in enumerate(codes, 1)}, status=codes.get)
+        self.assertEqual([p.message for p in problems], ["link returns HTTP 404: https://b"])
 
 
 class MainTest(unittest.TestCase):

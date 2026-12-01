@@ -10,7 +10,8 @@ duplicate projects and empty cells.
 
 With --links it also asks GitHub whether every listed repository still
 exists, has moved or is archived. That needs a token in GITHUB_TOKEN or
-GH_TOKEN.
+GH_TOKEN. GitHub links that point at an account instead of a repository
+are reported as invalid targets.
 
 The exit status is 1 when a problem is found and 0 otherwise.
 """
@@ -44,15 +45,34 @@ Problem = namedtuple("Problem", "line message")
 def split_cells(line):
     """Split a table row into cells, keeping escaped pipes inside a cell.
 
-    GitHub keeps a pipe in the cell whenever a backslash comes right before
-    it, including after a doubled backslash.
+    A pipe belongs to the cell only when it is preceded by an odd number of
+    backslashes (``\\|``). With an even number — including none — the pipe
+    is a column boundary, because the backslashes pair up into literal
+    backslashes first (``\\\\|`` is a literal backslash followed by a
+    delimiter).
     """
-    parts = re.split(r"(?<!\\)\|", line.strip())
-    if parts and parts[0] == "":
-        parts = parts[1:]
-    if parts and parts[-1].strip() == "":
-        parts = parts[:-1]
-    return [part.strip() for part in parts]
+    cells = []
+    current = []
+    backslashes = 0
+    for char in line.strip():
+        if char == "\\":
+            backslashes += 1
+            current.append(char)
+        elif char == "|" and backslashes % 2 == 0:
+            cells.append("".join(current).strip())
+            current = []
+            backslashes = 0
+        else:
+            # Any other character, including a pipe escaped by an odd run
+            # of backslashes, stays in the cell.
+            backslashes = 0
+            current.append(char)
+    cells.append("".join(current).strip())
+    if cells and cells[0] == "":
+        cells = cells[1:]
+    if cells and cells[-1] == "":
+        cells = cells[:-1]
+    return cells
 
 
 def find_rows(text):
@@ -264,6 +284,10 @@ def url_status(url):
 def check_other_links(others, status=url_status):
     problems = []
     for url, line in sorted(others.items(), key=lambda item: item[1]):
+        if is_github_account_link(url):
+            # Reported by check_github_account_links instead: the page
+            # replying says nothing about whether it is a repository.
+            continue
         code = status(url)
         # 401/403/429 mean the site refused an anonymous script, not that the page is gone.
         if code is None:
@@ -273,14 +297,27 @@ def check_other_links(others, status=url_status):
     return problems
 
 
-def not_a_repository(others):
-    """Notes for GitHub links that point at an account or project board, not a repository."""
-    notes = []
-    for url, line in sorted(others.items(), key=lambda item: item[1]):
-        host = (urllib.parse.urlsplit(url).hostname or "").lower()
-        if host in ("github.com", "www.github.com"):
-            notes.append(f"line {line}: link is not a repository, so it was only checked for a reply: {url}")
-    return notes
+def is_github_account_link(url):
+    """True for a github.com link that does not point at a repository.
+
+    `others` only holds links `repo_name` could not parse, so a github.com
+    URL in it is an account, organization, or special page.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("github.com", "www.github.com") and repo_name(url) is None
+
+
+def check_github_account_links(others):
+    """Problems for GitHub links that point at an account, not a repository.
+
+    An accessible organization page is not a listed project, so it must not
+    pass just because it replies to an HTTP check.
+    """
+    return [
+        Problem(line, f"link is not a GitHub repository: {url}")
+        for url, line in sorted(others.items(), key=lambda item: item[1])
+        if is_github_account_link(url)
+    ]
 
 
 def report(path, problems, notes):
@@ -324,8 +361,8 @@ def main(argv=None):
             print(f"could not check repositories: {error}", file=sys.stderr)
             return 2
         repo_problems, repo_notes = check_repos(repos, found)
-        problems += repo_problems + check_other_links(others)
-        notes += repo_notes + not_a_repository(others)
+        problems += repo_problems + check_other_links(others) + check_github_account_links(others)
+        notes += repo_notes
 
     report(args.readme, problems, notes)
     if problems:
